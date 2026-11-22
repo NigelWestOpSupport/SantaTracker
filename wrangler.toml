@@ -1,0 +1,11 @@
+name = "santa-tracker"
+main = "worker.js"
+compatibility_date = "2024-09-23"
+
+[vars]
+# Your Traccar web address: a hostname over HTTPS, no trailing slash.
+TRACCAR_URL = "https://YOUR-TRACCAR-ADDRESS"
+
+# The API token is a secret, not a variable. Set it with:
+#   npx wrangler@3 secret put TRACCAR_TOKEN
+# For local testing, put it in .dev.vars (see .dev.vars.example).
