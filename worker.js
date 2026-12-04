@@ -34,8 +34,10 @@ const CONFIG = {
   //   ] },
   // EXAMPLE DATES – replace with your own.
   schedule: [
-    { date: "2026-12-03", start: "18:00", end: "20:00" },
-    { date: "2026-12-06", start: "16:45", end: "20:00" },
+    { date: "2026-12-03", start: "18:00", end: "20:00", stops: [
+        { name: "Village Green", time: "17:15", lat: 51.14123, lon: -0.48765 },
+        { name: "Church Lane", time: "18:00", lat: 51.13987, lon: -0.49012 },
+    ] },
     // Example test slot:
     // { date: "2026-11-20", start: "19:00", end: "21:00", test: true },
   ],
@@ -54,14 +56,12 @@ const CONFIG = {
   pollSeconds: 5,  // how often each viewer's map asks for an update
   cacheSeconds: 5, // how long the Worker reuses one Traccar answer for all viewers
 
-  // Map centre when there's no position to show: [latitude, longitude]. Set this to your area.
-  // (The value below is approximately the centre of Cranleigh, Surrey.)
+  // Map centre when there's no position to show. ASSUMPTION: approximate centre of Cranleigh.
   mapCentre: [51.1405, -0.4875],
   mapZoom: 14,
 
   // Websites allowed to show the map in an iframe.
-  // Use your site's exact origin(s): scheme + host, no path. Example values below.
-  allowedEmbedders: ["https://example.org", "https://www.example.org"],
+  allowedEmbedders: ["https://cranleighlions.org", "https://www.cranleighlions.org"],
 };
 // ============================================================================
 
@@ -168,19 +168,38 @@ async function buildTourData(env, slot, now) {
     }
   }
 
-  // Merge both trackers' fixes, newest GPS fix = Santa's position.
+  // Merge both trackers' fixes in GPS-time order.
   const points = perDevice
     .flat()
     .filter(usablePosition)
-    .map((p) => ({ lat: round5(p.latitude), lon: round5(p.longitude), t: Date.parse(p.fixTime) }))
+    .map((p) => ({ dev: p.deviceId, lat: round5(p.latitude), lon: round5(p.longitude), t: Date.parse(p.fixTime) }))
     .filter((p) => !Number.isNaN(p.t) && p.t >= slot.openFrom)
     .sort((a, b) => a.t - b.t);
 
-  const position = points.length ? points[points.length - 1] : null;
-
-  // Thin the merged track so the two trackers don't zig-zag over each other.
-  const route = [];
+  // Santa's position = the coordinates of the tracker whose position CHANGED most recently.
+  // A tracker that thinks it is stationary (Teltonika Static Navigation) keeps repeating the
+  // same coordinates with fresh timestamps. Picking simply the newest record made Santa flip
+  // between two frozen spots up to 250 m apart (3 Dec 2026 tour). Repeated coordinates count
+  // as contact, but not as movement.
+  const state = new Map(); // deviceId -> { lat, lon, since, t }
+  const track = [];        // selected position after each record, timestamped by that record
   for (const p of points) {
+    const s = state.get(p.dev);
+    if (!s || s.lat !== p.lat || s.lon !== p.lon) state.set(p.dev, { lat: p.lat, lon: p.lon, since: p.t, t: p.t });
+    else s.t = p.t;
+    let best = null;
+    for (const c of state.values()) {
+      if (!best || c.since > best.since || (c.since === best.since && c.t > best.t)) best = c;
+    }
+    track.push({ lat: best.lat, lon: best.lon, t: p.t });
+  }
+
+  const position = track.length ? track[track.length - 1] : null;
+
+  // Route follows the same selection, thinned to one point per ~8 s. Timestamps keep advancing
+  // while Santa's coordinates are unchanged, so the solid/dashed gap test still reflects contact.
+  const route = [];
+  for (const p of track) {
     const last = route[route.length - 1];
     if (!last || p.t - last[2] >= ROUTE_POINT_SPACING_MS) route.push([p.lat, p.lon, p.t]);
   }
@@ -250,10 +269,6 @@ const SANTA_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" w
 
 const STOP_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="34" height="34" aria-hidden="true"><circle cx="18" cy="18" r="16" fill="#ffffff" stroke="#1b6e3a" stroke-width="2.5"/><rect x="10.5" y="16" width="15" height="10" rx="1.2" fill="#c8102e"/><rect x="9.5" y="12.5" width="17" height="4.5" rx="1.2" fill="#e0263f"/><rect x="16.6" y="12.5" width="2.8" height="13.5" fill="#f2c230"/><path d="M18 12.6 C15.2 7.6 11.2 8.6 12.4 11.2 C13.3 12.8 16 12.9 18 12.6 Z M18 12.6 C20.8 7.6 24.8 8.6 23.6 11.2 C22.7 12.8 20 12.9 18 12.6 Z" fill="#f2c230"/></svg>`;
 
-function escHtml(t) {
-  return String(t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-}
-
 function pageHtml() {
   return `<!doctype html>
 <html lang="en-GB">
@@ -290,7 +305,7 @@ function pageHtml() {
 </head>
 <body>
 <div id="wrap">
-  <div id="map" role="region" aria-label="Map of Santa's sleigh in ${escHtml(CONFIG.placeName)}"></div>
+  <div id="map" role="region" aria-label="Map of Santa's sleigh in Cranleigh"></div>
   <div id="banner"><div id="msg" role="status" aria-live="polite"><strong>Loading Santa's tracker…</strong></div><div id="age"></div></div>
   <button id="follow" type="button">Follow Santa</button>
   <div id="status"></div>
@@ -299,7 +314,6 @@ function pageHtml() {
 (function () {
   var CENTRE = ${JSON.stringify(CONFIG.mapCentre)}, ZOOM = ${CONFIG.mapZoom};
   var SANTA_SVG = ${JSON.stringify(SANTA_SVG)};
-  var PLACE = ${JSON.stringify(escHtml(CONFIG.placeName))};
   var STOP_SVG = ${JSON.stringify(STOP_SVG)};
   var GAP_MS = ${ROUTE_GAP_MS};
   var showStatus = /[?&]status=1/.test(location.search);
@@ -409,7 +423,7 @@ function pageHtml() {
       } else if (d.next) {
         setBanner("", "<strong>Santa's sleigh isn't out right now</strong>Next visit: " + niceDate(d.next.date) + ", " + nice12(d.next.startText) + " to " + nice12(d.next.endText) + ".");
       } else {
-        setBanner("", "<strong>Santa has finished his rounds for this year</strong>Thank you, " + PLACE + "!");
+        setBanner("", "<strong>Santa has finished his rounds for this year</strong>Thank you, Cranleigh!");
       }
       age.textContent = ""; return;
     }
@@ -443,7 +457,7 @@ function pageHtml() {
     var el = marker && marker.getElement(); if (el) el.classList.toggle("lost", lost);
 
     if (lost) {
-      setBanner("lost", "<strong>We've lost contact with Santa's sleigh</strong>Mobile signal in " + PLACE + " can be patchy, so this usually clears in a few minutes. Last seen at " + ukTime(d.lastContact) + ".");
+      setBanner("lost", "<strong>We've lost contact with Santa's sleigh</strong>Cranleigh's mobile signal is patchy, so this usually clears in a few minutes. Last seen at " + ukTime(d.lastContact) + ".");
       age.textContent = "";
     } else if (delayed) {
       setBanner("delayed", "<strong>Santa's signal is weak</strong>Waiting for the next update.");
@@ -461,7 +475,13 @@ function pageHtml() {
   function poll() {
     fetch("/api/santa", { cache: "no-store" })
       .then(function (r) { return r.json(); })
-      .then(function (d) { lastData = d; fetchedAt = Date.now(); failures = 0; render(); schedule(d.pollSeconds); })
+      .then(function (d) {
+        // Different Worker instances cache separately, so an answer can be older than the last one.
+        // Ignore it rather than move Santa backwards.
+        var older = d.onTour && d.position && lastData && lastData.onTour && lastData.position && d.position.t < lastData.position.t;
+        if (!older) { lastData = d; fetchedAt = Date.now(); }
+        failures = 0; render(); schedule(d.pollSeconds);
+      })
       .catch(function () { failures++; render(); schedule(5); });
   }
   function schedule(s) { setTimeout(poll, Math.max(2, s || 5) * 1000); }
